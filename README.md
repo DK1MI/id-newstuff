@@ -3,11 +3,11 @@
 RSS feed of new uploads to the Doom archive [/idgames](https://www.gamers.org/pub/idgames/newstuff/).
 Each item has the title from the WAD's readme, the full readme as its body, and a link to its Doomworld page.
 
-**Feed: https://rz01.org/idgames-rss/idgames.xml**
+**Feed: https://rz01.org/id-newstuff/index.xml**
 
 A GitHub Action checks for new files every hour and publishes the feed to GitHub Pages.
 `cache.json` holds what has already been fetched; the action updates it.
 
 To build the feed yourself (Python 3, no dependencies):
 
-    python3 idgames_rss.py -o idgames.xml
+    python3 idgames_rss.py -o index.xml
