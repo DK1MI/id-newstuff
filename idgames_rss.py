@@ -7,36 +7,41 @@ the body is the complete readme. Python standard library only.
     idgames_rss.py -o /var/www/html/idgames.xml
 """
 import argparse
+import gzip
 import html
+import http.client
 import json
 import os
 import re
 import sys
-import urllib.error
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+import zlib
 from email.utils import formatdate, parsedate_to_datetime
 
-NEWSTUFF = "https://www.gamers.org/pub/idgames/newstuff/"
-API = "https://www.doomworld.com/idgames/api/api.php"
+MIRROR = "https://ftp.fu-berlin.de/pc/games/idgames/"
+NEWSTUFF = MIRROR + "newstuff/"
 PAGES = "https://www.doomworld.com/idgames/"
 UA = "idgames-rss/1.0"
-WORKERS = 4                 # stay gentle on a volunteer-run server
-MAX_README = 1024 * 1024
+PAUSE = 0.5                 # seconds before each request, to avoid bursts
+TIMEOUT = 30
 ATOM = "http://www.w3.org/2005/Atom"
 
-ROW = re.compile(r'<a href="([^"/?]+)\.(txt|zip)">.*?</a>\s+(\d{4}-\d\d-\d\d \d\d:\d\d)', re.I)
+ROW = re.compile(r'<a href="([^"/?]+)"[^>]*>.*?</a>.*?(\d{4}-\d\d-\d\d \d\d:\d\d)')
 TITLE = re.compile(r"^[ \t]*title[ \t]*:[ \t]*(.*)$", re.I | re.M)
 # Characters that are not allowed in XML 1.0
 BAD_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 
-def fetch(url, method="GET", limit=-1):
-    req = urllib.request.Request(url, method=method, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read(limit), r.headers
+def fetch(path, method="GET"):
+    """Request a file of the mirror and return its content and headers."""
+    time.sleep(PAUSE)
+    req = urllib.request.Request(MIRROR + urllib.parse.quote(path), method=method,
+                                 headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        return r.read(), r.headers
 
 
 def decode(raw):
@@ -49,36 +54,38 @@ def decode(raw):
 
 
 def listing():
-    """Return {name: {"zip": time, "txt": time}}, times as shown by the server."""
-    page = fetch(NEWSTUFF)[0].decode("latin-1")
+    """Return {name: {"zip": [file name, time], "txt": [...]}} for the WADs in /newstuff."""
+    page = fetch("newstuff/")[0].decode("utf-8", "replace")
     if "Index of" not in page:
-        raise RuntimeError("unexpected reply instead of the directory listing")
+        raise ValueError("unexpected reply instead of the directory listing")
     files = {}
-    for name, ext, when in ROW.findall(page):
-        files.setdefault(html.unescape(urllib.parse.unquote(name)), {})[ext.lower()] = when
+    for link, when in ROW.findall(page):
+        filename = html.unescape(urllib.parse.unquote(link))
+        name, ext = os.path.splitext(filename)
+        if ext.lower() in (".zip", ".txt"):
+            files.setdefault(name, {})[ext.lower()[1:]] = [filename, when]
     return {n: f for n, f in files.items() if "zip" in f}
 
 
-def permalink(name):
-    """The file's Doomworld page, or None if it is not there (yet)."""
-    query = urllib.parse.urlencode(
-        {"action": "search", "type": "filename", "query": name, "out": "json"})
-    try:
-        found = json.loads(fetch(f"{API}?{query}")[0]).get("content", {}).get("file") or []
-        if isinstance(found, dict):     # a single hit is not wrapped in a list
-            found = [found]
-        hits = [f for f in found if f["filename"].lower() == f"{name}.zip".lower()
-                and f["url"].startswith(PAGES)]
-        return max(hits, key=lambda f: f["id"])["url"] if hits else None
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-        print(f"{name}: no Doomworld link: {e}", file=sys.stderr)
-        return None
+def permalinks():
+    """Return {zip name: Doomworld page}, worked out from the archive's own file index.
+
+    Doomworld mirrors the archive's paths. Its API is not used because it seems to
+    refuse requests from many servers.
+    """
+    pages = {}
+    index = gzip.decompress(fetch("fullsort.gz")[0]).decode("latin-1")
+    for line in index.splitlines():     # "2026/12/26  1881738  levels/doom2/.../x.zip", newest first
+        path = line.split(None, 2)[-1] if line[:4].isdigit() else ""
+        folder, _, name = path.rpartition("/")
+        if name.lower().endswith(".zip") and folder.split("/")[0] not in ("", "newstuff", "incoming"):
+            pages.setdefault(name.lower(), PAGES + urllib.parse.quote(path[:-4]))
+    return pages
 
 
 def load_item(name, seen):
-    base = NEWSTUFF + urllib.parse.quote(name)
-    modified = fetch(base + ".zip", "HEAD")[1]["Last-Modified"]
-    readme = decode(fetch(base + ".txt", limit=MAX_README)[0]) if "txt" in seen else ""
+    readme = decode(fetch("newstuff/" + seen["txt"][0])[0]) if "txt" in seen else ""
+    modified = fetch("newstuff/" + seen["zip"][0], "HEAD")[1]["Last-Modified"]
     m = TITLE.search(readme)
     return {
         "name": name,
@@ -86,21 +93,34 @@ def load_item(name, seen):
         "time": int(parsedate_to_datetime(modified).timestamp()),
         "title": (m and " ".join(m[1].split())) or f"{name}.zip",
         "readme": readme or "(no readme)",
-        "zip": base + ".zip",
-        "page": permalink(name),
+        "zip": NEWSTUFF + urllib.parse.quote(seen["zip"][0]),
+        "page": None,       # filled in by update()
     }
 
 
-def refresh(name, seen, old):
-    """Return the item for one file, downloading only what is new."""
-    try:
-        if not old or old["seen"] != seen:
-            return load_item(name, seen)
-        if not old["page"]:
-            return {**old, "page": permalink(name)}
-    except (OSError, ValueError, TypeError) as e:
-        print(f"{name}: skipped, retrying next run: {e}", file=sys.stderr)
-    return old
+ERRORS = (OSError, EOFError, ValueError, TypeError, zlib.error, http.client.HTTPException)
+
+
+def update(cache):
+    """Bring the cache up to date and return the number of WADs in /newstuff."""
+    files = listing()
+    for name, seen in files.items():
+        if name in cache and cache[name]["seen"] == seen:
+            continue
+        try:
+            cache[name] = load_item(name, seen)
+        except ERRORS as e:
+            print(f"{name}: skipped, retrying next run: {e!r}", file=sys.stderr)
+
+    missing = [it for it in cache.values() if not it["page"]]
+    if missing:
+        try:
+            pages = permalinks()
+            for it in missing:
+                it["page"] = pages.get(f"{it['name']}.zip".lower())
+        except ERRORS as e:
+            print(f"no Doomworld links, retrying next run: {e!r}", file=sys.stderr)
+    return len(files)
 
 
 def build(items, self_url):
@@ -128,10 +148,12 @@ def build(items, self_url):
     return ET.tostring(rss, encoding="utf-8", xml_declaration=True)
 
 
-def write(path, data):
+def write(path, data, mode=None):
     tmp = f"{path}.tmp"
     with open(tmp, "wb") as f:
         f.write(data)
+    if mode is not None:
+        os.chmod(tmp, mode)
     os.replace(tmp, path)
 
 
@@ -152,19 +174,15 @@ def main():
         cache = {}
 
     try:
-        files = listing()
-    except (OSError, RuntimeError) as e:
-        sys.exit(f"cannot read {NEWSTUFF}: {e}")    # the existing feed stays as it is
-
-    with ThreadPoolExecutor(WORKERS) as pool:
-        fresh = pool.map(lambda n: (n, refresh(n, files[n], cache.get(n))), files)
-        cache.update((n, it) for n, it in fresh if it)
+        count = update(cache)
+    except ERRORS as e:
+        sys.exit(f"cannot read {NEWSTUFF}: {e!r}")      # the existing feed stays as it is
 
     items = sorted(cache.values(), key=lambda i: (-i["time"], i["name"]))[:args.max_items]
     os.makedirs(os.path.dirname(os.path.abspath(args.cache)), exist_ok=True)
     write(args.cache, json.dumps({i["name"]: i for i in items}).encode())
-    write(args.output, build(items, args.self_url))
-    print(f"{len(items)} items, {len(files)} in /newstuff -> {args.output}")
+    write(args.output, build(items, args.self_url), 0o644)    # readable by the web server
+    print(f"{len(items)} items, {count} in /newstuff -> {args.output}")
 
 
 if __name__ == "__main__":
